@@ -1,0 +1,6 @@
+{
+  "name": "Verifikasi Kesehatan PKH - Kec. Baki",
+  "description": "Aplikasi verifikasi komitmen kesehatan PKH Kecamatan Baki lintas tahap dengan database Google Sheets, arsip formulir A4 landscape di Google Drive, dan laporan foto kegiatan publik KPM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
