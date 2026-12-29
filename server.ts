@@ -7,7 +7,8 @@ import { createServer as createViteServer } from 'vite';
 
 dotenv.config();
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT =
+  process.env.NODE_ENV === 'production' ? Number(process.env.PORT || 3000) : 3000;
 const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
@@ -972,9 +973,10 @@ async function startServer() {
         return;
       }
 
-      const [tahapTable, rekonTable] = await Promise.all([
+      const [tahapTable, rekonTable, anggotaTable] = await Promise.all([
         readSheetTable(spreadsheetId, 'Tahap', workspaceToken),
         readSheetTable(spreadsheetId, 'RekonKesehatan', workspaceToken),
+        readSheetTable(spreadsheetId, 'AnggotaKesehatan', workspaceToken),
       ]);
       const activeRow = tahapTable.rows.find((r) => r.data.StatusAktif === 'Aktif');
       if (!activeRow) {
@@ -997,15 +999,25 @@ async function startServer() {
         return;
       }
 
+      const kodeTahap = activeRow.data.KodeTahap;
       // Strict server-side No. KK + Desa check without leaking citizen info
       const kpmMatch = rekonTable.rows.find((r) => {
         const rDesa = String(r.data.Desa || r.data.KEL_NAME || '').trim().toLowerCase();
         const rKK = normalizeDigits(r.data.NOKK);
         const rTahap = String(r.data.KodeTahap || '').trim();
-        const inActiveTahap = !rTahap || rTahap === activeRow.data.KodeTahap;
+        const inActiveTahap = !rTahap || rTahap === kodeTahap;
         return inActiveTahap && rDesa === cleanDesa.toLowerCase() && rKK === cleanNoKK;
       });
-      if (!kpmMatch) {
+      const fallbackAnggotaMatch = !kpmMatch
+        ? anggotaTable.rows.find((a) => {
+            const aDesa = String(a.data.Desa || '').trim().toLowerCase();
+            const aKK = normalizeDigits(a.data.NOKK);
+            const aTahap = String(a.data.KodeTahap || '').trim();
+            return aTahap === kodeTahap && aDesa === cleanDesa.toLowerCase() && aKK === cleanNoKK;
+          })
+        : undefined;
+
+      if (!kpmMatch && !fallbackAnggotaMatch) {
         res.status(400).json({
           error:
             'Kombinasi No. KK dan Desa tidak ditemukan pada daftar sasaran tahap aktif. Periksa kembali penulisan Anda.',
@@ -1013,7 +1025,41 @@ async function startServer() {
         return;
       }
 
-      const kodeTahap = activeRow.data.KodeTahap;
+      const matchedKpmId = kpmMatch?.data.ID || fallbackAnggotaMatch?.data.KpmID || '';
+      const matchedDesa =
+        kpmMatch?.data.Desa ||
+        kpmMatch?.data.KEL_NAME ||
+        fallbackAnggotaMatch?.data.Desa ||
+        cleanDesa;
+      const matchedPengurus = kpmMatch?.data.NAMA_PENERIMA || '';
+
+      // Sync selected member from AnggotaKesehatan if anggotaId provided
+      const requestedAnggotaId = String(req.body?.anggotaId || '').trim();
+      let finalKategori = cleanKategori;
+      let finalNamaAnggota = cleanNamaAnggota;
+      if (requestedAnggotaId && requestedAnggotaId !== 'UMUM') {
+        const anggotaRow = anggotaTable.rows.find((a) => {
+          const rowId = a.data.ID || `ROW_${a.rowNumber}`;
+          if (rowId !== requestedAnggotaId) return false;
+          if (String(a.data.KodeTahap || '').trim() !== kodeTahap) return false;
+          const sameKpm = Boolean(matchedKpmId && a.data.KpmID === matchedKpmId);
+          const sameKK =
+            normalizeDigits(a.data.NOKK) === cleanNoKK &&
+            String(a.data.Desa || '').trim().toLowerCase() === cleanDesa.toLowerCase();
+          return sameKpm || sameKK;
+        });
+        if (anggotaRow) {
+          const dbKat = String(anggotaRow.data.Kategori || '').trim().toUpperCase();
+          if (['HAMIL', 'AUD', 'LANSIA', 'DISABILITAS'].includes(dbKat)) {
+            finalKategori = dbKat;
+          }
+          const dbNama = String(anggotaRow.data.NamaAnggota || '').trim();
+          if (dbNama) {
+            finalNamaAnggota = dbNama.slice(0, 120);
+          }
+        }
+      }
+
       const rootFotoFolder = await findOrCreateDriveFolder(FOTO_FOLDER_NAME, null, workspaceToken);
       const tahapFotoFolder = await findOrCreateDriveFolder(kodeTahap, rootFotoFolder, workspaceToken);
       const safeFileName = `FOTO_${kodeTahap}_${cleanBulan.replace(/[^a-zA-Z0-9]/g, '')}_${Date.now()}.${ext}`;
@@ -1038,12 +1084,12 @@ async function startServer() {
             KodeTahap: kodeTahap,
             Tanggal: tanggal,
             BulanVerifikasi: cleanBulan,
-            KpmID: kpmMatch.data.ID || '',
-            Desa: kpmMatch.data.Desa || kpmMatch.data.KEL_NAME || cleanDesa,
+            KpmID: matchedKpmId,
+            Desa: matchedDesa,
             NoKK: cleanNoKK,
-            NamaPengurus: kpmMatch.data.NAMA_PENERIMA || '',
-            NamaAnggota: cleanNamaAnggota,
-            Kategori: cleanKategori,
+            NamaPengurus: matchedPengurus,
+            NamaAnggota: finalNamaAnggota,
+            Kategori: finalKategori,
             JenisKegiatan: cleanJenis,
             Catatan: cleanCatatan,
             Foto: `drive:${uploaded.id}`,
@@ -1062,6 +1108,123 @@ async function startServer() {
         kodeTahap,
         tanggal,
         bulanVerifikasi: cleanBulan,
+      });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  // In-memory rate limiter for public No. KK lookup (20 requests/min/IP)
+  const cekKkRateMap = new Map<string, { count: number; resetAt: number }>();
+
+  app.post('/api/public/cek-kk', async (req, res) => {
+    try {
+      const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+        .split(',')[0]
+        .trim();
+      const now = Date.now();
+      const bucket = cekKkRateMap.get(ip);
+      if (!bucket || now > bucket.resetAt) {
+        cekKkRateMap.set(ip, { count: 1, resetAt: now + 60_000 });
+      } else {
+        if (bucket.count >= 20) {
+          res.status(429).json({
+            error: 'Terlalu banyak percobaan cek No. KK. Mohon tunggu 1 menit lalu coba lagi.',
+          });
+          return;
+        }
+        bucket.count += 1;
+      }
+
+      if (!publicBridge) {
+        res.status(503).json({
+          error:
+            'Portal laporan belum terhubung dengan Google Sheets. Mohon hubungi Admin PKH untuk mengaktifkan sistem.',
+        });
+        return;
+      }
+
+      const cleanDesa = String(req.body?.desa || '').trim();
+      const cleanNoKK = normalizeDigits(req.body?.noKK);
+      if (!cleanDesa || !/^\d{16}$/.test(cleanNoKK)) {
+        res.status(400).json({
+          error: 'Pilih Desa dan masukkan tepat 16 digit angka No. KK terlebih dahulu.',
+        });
+        return;
+      }
+
+      const { spreadsheetId, workspaceToken } = publicBridge;
+      const [tahapTable, rekonTable, anggotaTable] = await Promise.all([
+        readSheetTable(spreadsheetId, 'Tahap', workspaceToken),
+        readSheetTable(spreadsheetId, 'RekonKesehatan', workspaceToken),
+        readSheetTable(spreadsheetId, 'AnggotaKesehatan', workspaceToken),
+      ]);
+
+      const activeRow = tahapTable.rows.find((r) => r.data.StatusAktif === 'Aktif');
+      if (!activeRow) {
+        res.status(400).json({ error: 'Belum ada Tahap verifikasi aktif saat ini.' });
+        return;
+      }
+      if (activeRow.data.StatusBuka !== 'Terbuka') {
+        res.status(403).json({
+          error: `Tahap ${activeRow.data.NamaTahap} sudah dikunci dan tidak menerima laporan foto baru.`,
+        });
+        return;
+      }
+
+      const kodeTahap = activeRow.data.KodeTahap;
+      const kpmMatch = rekonTable.rows.find((r) => {
+        const rDesa = String(r.data.Desa || r.data.KEL_NAME || '').trim().toLowerCase();
+        const rKK = normalizeDigits(r.data.NOKK);
+        const rTahap = String(r.data.KodeTahap || '').trim();
+        const inActiveTahap = !rTahap || rTahap === kodeTahap;
+        return inActiveTahap && rDesa === cleanDesa.toLowerCase() && rKK === cleanNoKK;
+      });
+
+      const matchingMembers = anggotaTable.rows.filter((a) => {
+        if (String(a.data.KodeTahap || '').trim() !== kodeTahap) return false;
+        const aDesa = String(a.data.Desa || '').trim().toLowerCase();
+        const aKK = normalizeDigits(a.data.NOKK);
+        const sameKpm = Boolean(kpmMatch?.data.ID && a.data.KpmID === kpmMatch.data.ID);
+        const sameKK = aKK === cleanNoKK && aDesa === cleanDesa.toLowerCase();
+        return sameKpm || sameKK;
+      });
+
+      if (!kpmMatch && matchingMembers.length === 0) {
+        res.status(404).json({
+          error:
+            'Kombinasi No. KK dan Desa tidak ditemukan pada data sasaran tahap aktif. Periksa kembali penulisan Anda.',
+        });
+        return;
+      }
+
+      // Deduplicate by ID and NEVER expose NIK, alamat, RT/RW, or nominal
+      const seen = new Set<string>();
+      const members = matchingMembers
+        .filter((a) => {
+          const id = a.data.ID || `${a.rowNumber}`;
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        })
+        .map((a) => {
+          const katRaw = String(a.data.Kategori || 'LANSIA').toUpperCase();
+          const kategori = ['HAMIL', 'AUD', 'LANSIA', 'DISABILITAS'].includes(katRaw)
+            ? katRaw
+            : 'LANSIA';
+          return {
+            id: a.data.ID || `ROW_${a.rowNumber}`,
+            kategori,
+            namaAnggota: String(a.data.NamaAnggota || '').trim(),
+          };
+        });
+
+      res.json({
+        ok: true,
+        kodeTahap,
+        desa: kpmMatch?.data.Desa || kpmMatch?.data.KEL_NAME || matchingMembers[0]?.data.Desa || cleanDesa,
+        namaPengurus: String(kpmMatch?.data.NAMA_PENERIMA || '').trim(),
+        members,
       });
     } catch (error) {
       handleError(res, error);
